@@ -46,9 +46,20 @@ pub fn show_exclusive_mode_ended() {
     let _ = toast(TITLE_APP, i18n::strings().notif_exclusive_end);
 }
 
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn build_toast_xml(title: &str, body: &str) -> String {
+    let t = escape_xml(title);
+    let b = escape_xml(body);
     format!(
-        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual></toast>"
+        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{t}</text><text>{b}</text></binding></visual></toast>"
     )
 }
 

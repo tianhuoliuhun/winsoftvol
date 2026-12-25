@@ -11,6 +11,10 @@ mod i18n;
 #[cfg(windows)]
 mod notification;
 #[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod single_instance;
 mod tray;
 #[cfg(windows)]
@@ -249,6 +253,35 @@ fn run() -> anyhow::Result<()> {
     )?;
     let cfg_state = Arc::new(RwLock::new(initial_cfg));
 
+    fn make_popup_snapshot(
+        cfg: &config::Config,
+        bridge: &Option<audio::AudioBridge>,
+        softvol: bool,
+        cap: u32,
+    ) -> popup::PopupSnapshot {
+        let (connected, volume_pct, muted) = match bridge {
+            Some(b) => {
+                let (v, m) = b.current_volume();
+                (true, (v * 100.0).round() as u32, m)
+            }
+            None => (false, 0, false),
+        };
+        let dev_state = device_menu_state(cfg);
+        popup::PopupSnapshot {
+            connected,
+            volume_pct,
+            muted,
+            cap_percent: cap,
+            cap_presets: cfg.general.cap_presets.clone(),
+            softvol,
+            night: cfg.general.night_enabled,
+            autostart: cfg.general.autostart,
+            all_devices: dev_state.all_allowed,
+            devices: dev_state.items,
+            lang: i18n::lang(),
+        }
+    }
+
     // Track config file mtime to detect external edits for hot-reload
     let mut last_config_mtime: Option<std::time::SystemTime> =
         std::fs::metadata(config::Config::path())
@@ -272,6 +305,41 @@ fn run() -> anyhow::Result<()> {
             let _ = b.set_volume(vol as f32 / 100.0);
         }
     }
+
+    let popup_menu = popup::PopupMenu::new(make_popup_snapshot(
+        &cfg_state.read().unwrap(),
+        &bridge,
+        softvol_flag.load(Ordering::Relaxed),
+        cap_flag.load(Ordering::Relaxed),
+    ))?;
+
+    fn make_settings_snapshot(
+        cfg: &config::Config,
+        softvol: bool,
+        cap: u32,
+    ) -> settings::SettingsSnapshot {
+        let dev_state = device_menu_state(cfg);
+        settings::SettingsSnapshot {
+            autostart: cfg.general.autostart,
+            softvol,
+            scroll_step: cfg.general.scroll_step_percent,
+            startup_volume: cfg.general.startup_volume,
+            lang: i18n::lang(),
+            cap_percent: cap,
+            night_enabled: cfg.general.night_enabled,
+            night_cap: cfg.general.night_cap,
+            night_start: cfg.general.night_start.clone(),
+            night_end: cfg.general.night_end.clone(),
+            all_devices: dev_state.all_allowed,
+            devices: dev_state.items,
+        }
+    }
+
+    let settings_win = settings::SettingsWindow::new(make_settings_snapshot(
+        &cfg_state.read().unwrap(),
+        softvol_flag.load(Ordering::Relaxed),
+        cap_flag.load(Ordering::Relaxed),
+    ))?;
 
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0)? };
 
@@ -312,8 +380,21 @@ fn run() -> anyhow::Result<()> {
                     let _ = tray_state.update_icon(icon);
                 }
                 let tooltip = i18n::strings().tooltip(pct, cap, muted);
+                let status_text = if muted {
+                    format!("🔇 {tooltip}")
+                } else {
+                    format!("● {tooltip}")
+                };
                 tray_state.set_tooltip(&tooltip);
-                tray_state.set_status(&tooltip);
+                tray_state.set_status(&status_text);
+                if popup_menu.is_visible() {
+                    popup_menu.update(make_popup_snapshot(
+                        &cfg_state.read().unwrap(),
+                        &bridge,
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap,
+                    ));
+                }
             }
         } else if last_display.take().is_some() {
             // The bridge went away (pinned device unplugged, disallowed, or the
@@ -321,6 +402,14 @@ fn run() -> anyhow::Result<()> {
             tray_state.set_status(i18n::strings().status_inactive);
             if let Ok(icon) = tray::render_base_icon() {
                 let _ = tray_state.update_icon(icon);
+            }
+            if popup_menu.is_visible() {
+                popup_menu.update(make_popup_snapshot(
+                    &cfg_state.read().unwrap(),
+                    &bridge,
+                    softvol_flag.load(Ordering::Relaxed),
+                    cap_flag.load(Ordering::Relaxed),
+                ));
             }
         }
 
@@ -490,6 +579,18 @@ fn run() -> anyhow::Result<()> {
                         let _ = b.toggle_mute();
                     }
                 }
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Right,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => {
+                    popup_menu.toggle_at_cursor(make_popup_snapshot(
+                        &cfg_state.read().unwrap(),
+                        &bridge,
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
                 tray_icon::TrayIconEvent::Enter { .. } => {
                     CURSOR_OVER_TRAY.store(true, Ordering::Relaxed);
                     let mut pt = windows::Win32::Foundation::POINT::default();
@@ -504,6 +605,282 @@ fn run() -> anyhow::Result<()> {
                     CURSOR_OVER_TRAY.store(false, Ordering::Relaxed);
                 }
                 _ => {}
+            }
+        }
+
+        for action in popup::drain_actions() {
+            match action {
+                popup::PopupAction::SetVolume(vol) => {
+                    if let Some(ref b) = bridge {
+                        let _ = b.set_volume(vol);
+                    }
+                }
+                popup::PopupAction::AdjustVolume(delta) => {
+                    if let Some(ref b) = bridge {
+                        let _ = b.adjust_volume(delta);
+                    }
+                }
+                popup::PopupAction::ToggleMute => {
+                    if let Some(ref b) = bridge {
+                        let _ = b.toggle_mute();
+                    }
+                }
+                popup::PopupAction::ToggleSoftvol => {
+                    let new_state = !softvol_flag.load(Ordering::Relaxed);
+                    softvol_flag.store(new_state, Ordering::Relaxed);
+                    tray_state.set_softvol(new_state);
+                    let mut cfg = cfg_state.write().unwrap();
+                    active_device_config_mut(&mut cfg).force_sw_volume = new_state;
+                    let _ = cfg.save();
+                }
+                popup::PopupAction::ToggleNight => {
+                    let new_state = {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.night_enabled = !cfg.general.night_enabled;
+                        let _ = cfg.save();
+                        cfg.general.night_enabled
+                    };
+                    tray_state.set_night(new_state);
+                    if !new_state && in_night_mode {
+                        in_night_mode = false;
+                        let cfg = cfg_state.read().unwrap();
+                        cap_flag.store(active_device_config(&cfg).cap_percent, Ordering::Relaxed);
+                        if let Some(ref b) = bridge {
+                            let _ = b.apply_cap();
+                        }
+                    }
+                }
+                popup::PopupAction::ToggleAutostart => {
+                    let new_state = !cfg_state.read().unwrap().general.autostart;
+                    if let Err(e) = autostart::set(new_state) {
+                        eprintln!("autostart error: {e}");
+                    }
+                    tray_state.set_autostart(new_state);
+                    let mut cfg = cfg_state.write().unwrap();
+                    cfg.general.autostart = new_state;
+                    let _ = cfg.save();
+                }
+                popup::PopupAction::SetCap(pct) => {
+                    cap_flag.store(pct, Ordering::Relaxed);
+                    if let Some(ref b) = bridge {
+                        let _ = b.apply_cap();
+                    }
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        active_device_config_mut(&mut cfg).cap_percent = pct;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_volcap(pct);
+                }
+                popup::PopupAction::SelectAllDevices => {
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.devices = None;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_devices(&device_menu_state(&cfg_state.read().unwrap()));
+                    drop(bridge.take());
+                    {
+                        let cfg = cfg_state.read().unwrap();
+                        let (b, _) = create_bridge(&cfg, softvol_flag.clone(), cap_flag.clone());
+                        bridge = b;
+                    }
+                    popup_menu.update(make_popup_snapshot(
+                        &cfg_state.read().unwrap(),
+                        &bridge,
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
+                popup::PopupAction::ToggleDevice(name) => {
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        toggle_device(&mut cfg, &name);
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_devices(&device_menu_state(&cfg_state.read().unwrap()));
+                    drop(bridge.take());
+                    {
+                        let cfg = cfg_state.read().unwrap();
+                        let (b, _) = create_bridge(&cfg, softvol_flag.clone(), cap_flag.clone());
+                        bridge = b;
+                    }
+                    popup_menu.update(make_popup_snapshot(
+                        &cfg_state.read().unwrap(),
+                        &bridge,
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
+                popup::PopupAction::SetLanguage(lang) => {
+                    if lang != i18n::lang() {
+                        i18n::set(lang);
+                        {
+                            let mut cfg = cfg_state.write().unwrap();
+                            cfg.general.language = Some(lang.code().to_string());
+                            let _ = cfg.save();
+                        }
+                        tray_state.apply_language();
+                        last_display = None;
+                    }
+                }
+                popup::PopupAction::OpenConfig => {
+                    settings_win.show(make_settings_snapshot(
+                        &cfg_state.read().unwrap(),
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
+                popup::PopupAction::ShowAbout => {
+                    let latest = update_state.lock().unwrap().clone();
+                    about::show_about(latest.as_deref());
+                }
+                popup::PopupAction::Quit => {
+                    unsafe {
+                        let _ = KillTimer(HWND(0), 1);
+                    }
+                    drop(bridge.take());
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        for action in settings::drain_actions() {
+            match action {
+                settings::SettingsAction::ToggleAutostart => {
+                    let new_state = !cfg_state.read().unwrap().general.autostart;
+                    if let Err(e) = autostart::set(new_state) {
+                        eprintln!("autostart error: {e}");
+                    }
+                    tray_state.set_autostart(new_state);
+                    let mut cfg = cfg_state.write().unwrap();
+                    cfg.general.autostart = new_state;
+                    let _ = cfg.save();
+                }
+                settings::SettingsAction::ToggleSoftvol => {
+                    let new_state = !softvol_flag.load(Ordering::Relaxed);
+                    softvol_flag.store(new_state, Ordering::Relaxed);
+                    tray_state.set_softvol(new_state);
+                    let mut cfg = cfg_state.write().unwrap();
+                    active_device_config_mut(&mut cfg).force_sw_volume = new_state;
+                    let _ = cfg.save();
+                }
+                settings::SettingsAction::SetScrollStep(step) => {
+                    scroll_step.store(step, Ordering::Relaxed);
+                    let mut cfg = cfg_state.write().unwrap();
+                    cfg.general.scroll_step_percent = step;
+                    let _ = cfg.save();
+                }
+                settings::SettingsAction::SetStartupVolume(vol) => {
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.startup_volume = vol;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_startup_vol(vol);
+                }
+                settings::SettingsAction::SetLanguage(lang) => {
+                    if lang != i18n::lang() {
+                        i18n::set(lang);
+                        {
+                            let mut cfg = cfg_state.write().unwrap();
+                            cfg.general.language = Some(lang.code().to_string());
+                            let _ = cfg.save();
+                        }
+                        tray_state.apply_language();
+                        last_display = None;
+                    }
+                }
+                settings::SettingsAction::SetCap(pct) => {
+                    cap_flag.store(pct, Ordering::Relaxed);
+                    if let Some(ref b) = bridge {
+                        let _ = b.apply_cap();
+                    }
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        active_device_config_mut(&mut cfg).cap_percent = pct;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_volcap(pct);
+                }
+                settings::SettingsAction::ToggleNight => {
+                    let new_state = {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.night_enabled = !cfg.general.night_enabled;
+                        let _ = cfg.save();
+                        cfg.general.night_enabled
+                    };
+                    tray_state.set_night(new_state);
+                    if !new_state && in_night_mode {
+                        in_night_mode = false;
+                        let cfg = cfg_state.read().unwrap();
+                        cap_flag.store(active_device_config(&cfg).cap_percent, Ordering::Relaxed);
+                        if let Some(ref b) = bridge {
+                            let _ = b.apply_cap();
+                        }
+                    }
+                }
+                settings::SettingsAction::SetNightCap(nc) => {
+                    let mut cfg = cfg_state.write().unwrap();
+                    cfg.general.night_cap = nc;
+                    let _ = cfg.save();
+                    if in_night_mode {
+                        cap_flag.store(nc, Ordering::Relaxed);
+                        if let Some(ref b) = bridge {
+                            let _ = b.apply_cap();
+                        }
+                    }
+                }
+                settings::SettingsAction::SetNightWindow(start, end) => {
+                    let mut cfg = cfg_state.write().unwrap();
+                    cfg.general.night_start = start;
+                    cfg.general.night_end = end;
+                    let _ = cfg.save();
+                }
+                settings::SettingsAction::SelectAllDevices => {
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.devices = None;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_devices(&device_menu_state(&cfg_state.read().unwrap()));
+                    drop(bridge.take());
+                    {
+                        let cfg = cfg_state.read().unwrap();
+                        let (b, _) = create_bridge(&cfg, softvol_flag.clone(), cap_flag.clone());
+                        bridge = b;
+                    }
+                    settings_win.update(make_settings_snapshot(
+                        &cfg_state.read().unwrap(),
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
+                settings::SettingsAction::ToggleDevice(name) => {
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        toggle_device(&mut cfg, &name);
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_devices(&device_menu_state(&cfg_state.read().unwrap()));
+                    drop(bridge.take());
+                    {
+                        let cfg = cfg_state.read().unwrap();
+                        let (b, _) = create_bridge(&cfg, softvol_flag.clone(), cap_flag.clone());
+                        bridge = b;
+                    }
+                    settings_win.update(make_settings_snapshot(
+                        &cfg_state.read().unwrap(),
+                        softvol_flag.load(Ordering::Relaxed),
+                        cap_flag.load(Ordering::Relaxed),
+                    ));
+                }
+                settings::SettingsAction::OpenConfigFile => {
+                    open_config_file();
+                }
             }
         }
 

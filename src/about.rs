@@ -63,24 +63,27 @@ pub fn show_about(latest_version: Option<&str>) {
             UI::{
                 Controls::{
                     TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_FLAGS, TDCBF_OK_BUTTON,
-                    TDF_ALLOW_DIALOG_CANCELLATION, TDF_ENABLE_HYPERLINKS, TDF_USE_HICON_MAIN,
+                    TDF_ALLOW_DIALOG_CANCELLATION, TDF_ENABLE_HYPERLINKS, TDF_SIZE_TO_CONTENT,
+                    TDF_USE_HICON_MAIN,
                 },
                 WindowsAndMessaging::LoadIconW,
             },
         },
     };
 
-    const HOMEPAGE: &str = "https://github.com/jeffreytse/winsoftvol";
+    const HOMEPAGE: &str = "https://github.com/tianhuoliuhun/winsoftvol";
+    const UPSTREAM: &str = "https://github.com/jeffreytse/winsoftvol";
     const SPONSOR: &str = "https://github.com/sponsors/jeffreytse";
 
     let s = i18n::strings();
     let update_line = latest_version
         .map(|tag| {
-            let url = format!("https://github.com/jeffreytse/winsoftvol/releases/tag/{tag}");
+            let url = format!("{HOMEPAGE}/releases/tag/{tag}");
             s.about_update(&url, tag)
         })
         .unwrap_or_default();
 
+    let heading = format!("软音桥 · WinSoftVol v{}", env!("CARGO_PKG_VERSION"));
     let content = s.about_body(
         env!("CARGO_PKG_VERSION"),
         env!("GIT_HASH"),
@@ -91,9 +94,14 @@ pub fn show_about(latest_version: Option<&str>) {
         SPONSOR,
         &update_line,
     );
+    let footer = format!(
+        "<a href=\"{HOMEPAGE}\">GitHub</a>  ·  <a href=\"{UPSTREAM}\">Upstream</a>  ·  <a href=\"{SPONSOR}\">Sponsor \u{2665}</a>"
+    );
 
     let title_w = null_terminated_utf16(s.about_title);
+    let heading_w = null_terminated_utf16(&heading);
     let content_w = null_terminated_utf16(&content);
+    let footer_w = null_terminated_utf16(&footer);
 
     let hicon = unsafe {
         GetModuleHandleW(None)
@@ -103,10 +111,14 @@ pub fn show_about(latest_version: Option<&str>) {
 
     let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
     config.cbSize = size_of::<TASKDIALOGCONFIG>() as u32;
-    config.dwFlags = TASKDIALOG_FLAGS(TDF_ENABLE_HYPERLINKS.0 | TDF_ALLOW_DIALOG_CANCELLATION.0);
+    config.dwFlags = TASKDIALOG_FLAGS(
+        TDF_ENABLE_HYPERLINKS.0 | TDF_ALLOW_DIALOG_CANCELLATION.0 | TDF_SIZE_TO_CONTENT.0,
+    );
     config.dwCommonButtons = TDCBF_OK_BUTTON;
     config.pszWindowTitle = PCWSTR(title_w.as_ptr());
+    config.pszMainInstruction = PCWSTR(heading_w.as_ptr());
     config.pszContent = PCWSTR(content_w.as_ptr());
+    config.pszFooter = PCWSTR(footer_w.as_ptr());
     config.pfCallback = Some(hyperlink_callback);
 
     if let Some(icon) = hicon {

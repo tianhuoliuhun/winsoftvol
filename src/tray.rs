@@ -43,6 +43,7 @@ pub struct Tray {
     softvol_item: CheckMenuItem,
     night_item: CheckMenuItem,
     devices_all_item: CheckMenuItem,
+    devices_sep: PredefinedMenuItem,
     devices_empty_item: MenuItem,
     volcap_submenu: Submenu,
     sv_submenu: Submenu,
@@ -135,6 +136,7 @@ pub fn build_tray(
     let devices_all_item =
         CheckMenuItem::new(s.menu_all_devices, true, devices.all_allowed, None);
     let devices_all_id = devices_all_item.id().clone();
+    let devices_sep = PredefinedMenuItem::separator();
     let devices_empty_item = MenuItem::new(s.menu_no_devices, false, None);
 
     let mut device_items: Vec<CheckMenuItem> = Vec::new();
@@ -145,7 +147,10 @@ pub fn build_tray(
         device_items.push(item);
     }
 
-    let mut dev_dyn: Vec<&dyn IsMenuItem> = vec![&devices_all_item as &dyn IsMenuItem];
+    let mut dev_dyn: Vec<&dyn IsMenuItem> = vec![
+        &devices_all_item as &dyn IsMenuItem,
+        &devices_sep as &dyn IsMenuItem,
+    ];
     for item in &device_items {
         dev_dyn.push(item as &dyn IsMenuItem);
     }
@@ -180,7 +185,6 @@ pub fn build_tray(
         .ok_or_else(|| anyhow::anyhow!("embedded tray icon could not be decoded"))?;
 
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip(s.tooltip_active)
         .with_icon(icon)
@@ -205,6 +209,7 @@ pub fn build_tray(
         softvol_item,
         night_item,
         devices_all_item,
+        devices_sep,
         devices_empty_item,
         volcap_submenu,
         sv_submenu,
@@ -247,6 +252,8 @@ fn bar_filled_px(volume: f32, size: u32) -> u32 {
 
 const ICON_SIZE: u32 = 32;
 const BAR_HEIGHT: u32 = 6;
+const BAR_MARGIN_X: u32 = 2;
+const BAR_MARGIN_BOTTOM: u32 = 1;
 
 /// The plain application icon, used when no bridge is attached.
 pub fn render_base_icon() -> anyhow::Result<tray_icon::Icon> {
@@ -256,33 +263,67 @@ pub fn render_base_icon() -> anyhow::Result<tray_icon::Icon> {
     Ok(tray_icon::Icon::from_rgba(base.as_raw().clone(), w, h)?)
 }
 
-/// Renders a 32×32 icon with a volume bar overlaid on the bottom rows.
+/// Renders a 32×32 icon with a pill-style volume bar overlaid near the bottom.
 ///
-/// A dark separator is drawn just above the bar so the fill stays readable
-/// where the artwork underneath is light. Bar is white when active, red when
-/// muted.
+/// Uses Lanczos3 resampling for crisp edges, a subtle dark translucent track
+/// with rounded end-caps, and a slightly brighter top row on the fill so it
+/// stays readable on both light and dark taskbars.
 pub fn render_volume_icon(volume: f32, muted: bool) -> anyhow::Result<tray_icon::Icon> {
     let base = base_icon_rgba()
         .ok_or_else(|| anyhow::anyhow!("embedded tray icon could not be decoded"))?;
-    let mut img = image::imageops::resize(base, ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Triangle);
+    let mut img =
+        image::imageops::resize(base, ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Lanczos3);
 
-    let bar_color = if muted {
-        image::Rgba([220u8, 70, 70, 255])
+    let bar_w = ICON_SIZE - BAR_MARGIN_X * 2;
+    let bar_x0 = BAR_MARGIN_X;
+    let bar_y1 = ICON_SIZE - BAR_MARGIN_BOTTOM;
+    let bar_y0 = bar_y1 - BAR_HEIGHT;
+
+    let filled = bar_filled_px(volume, bar_w);
+
+    let fill_top = if muted {
+        image::Rgba([248u8, 108, 108, 255])
     } else {
-        image::Rgba([255u8, 255u8, 255u8, 255])
+        image::Rgba([255u8, 255, 255, 255])
     };
-    let track_color = image::Rgba([0u8, 0u8, 0u8, 140]);
-    let separator_color = image::Rgba([0u8, 0u8, 0u8, 90]);
+    let fill_body = if muted {
+        image::Rgba([226u8, 72, 72, 255])
+    } else {
+        image::Rgba([230u8, 240, 255, 255])
+    };
+    let track_color = image::Rgba([18u8, 22, 28, 185]);
+    let border_color = image::Rgba([0u8, 0, 0, 120]);
 
-    let filled = bar_filled_px(volume, ICON_SIZE);
-
-    let sep_y = ICON_SIZE - BAR_HEIGHT - 1;
-    for x in 0..ICON_SIZE {
-        img.put_pixel(x, sep_y, separator_color);
+    // Soft 1px top halo above the bar for separation against light backgrounds
+    if bar_y0 > 0 {
+        for lx in 1..(bar_w.saturating_sub(1)) {
+            let px = bar_x0 + lx;
+            img.put_pixel(px, bar_y0 - 1, border_color);
+        }
     }
-    for y in (ICON_SIZE - BAR_HEIGHT)..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            img.put_pixel(x, y, if x < filled { bar_color } else { track_color });
+
+    for ly in 0..BAR_HEIGHT {
+        for lx in 0..bar_w {
+            // Round all 4 outer corners by skipping the 4 corner pixels
+            let is_corner = (ly == 0 || ly == BAR_HEIGHT - 1) && (lx == 0 || lx == bar_w - 1);
+            if is_corner {
+                continue;
+            }
+            let px = bar_x0 + lx;
+            let py = bar_y0 + ly;
+            let is_border = ly == 0 || ly == BAR_HEIGHT - 1 || lx == 0 || lx == bar_w - 1;
+            let color = if lx < filled {
+                if ly == 1 {
+                    fill_top
+                } else {
+                    fill_body
+                }
+            } else if is_border {
+                border_color
+            } else {
+                track_color
+            };
+            img.put_pixel(px, py, color);
         }
     }
 
@@ -325,8 +366,10 @@ impl Tray {
         self.device_ids.clear();
         self.devices_all_item.set_checked(devices.all_allowed);
 
-        // The placeholder is re-appended below only when the list is empty.
+        // Keep the separator between "All devices" and the device list.
+        let _ = self.devices_submenu.remove(&self.devices_sep);
         let _ = self.devices_submenu.remove(&self.devices_empty_item);
+        let _ = self.devices_submenu.append(&self.devices_sep);
 
         for (name, checked) in &devices.items {
             let item = CheckMenuItem::new(elide_device_label(name), true, *checked, None);

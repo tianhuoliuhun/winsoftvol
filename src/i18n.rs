@@ -236,7 +236,7 @@ static EN: Strings = Strings {
     menu_about: "About WinSoftVol",
     menu_autostart: "Start on Windows startup",
     menu_softvol: "Force software volume",
-    menu_night: "Night mode",
+    menu_night: "Quiet hours",
     menu_volcap: "Max volume",
     menu_startup_vol: "Startup volume",
     menu_off: "Off",
@@ -248,12 +248,12 @@ static EN: Strings = Strings {
     menu_quit: "Quit WinSoftVol",
 
     tooltip_active: "WinSoftVol — active",
-    tooltip_volume: "{pct}% | cap: {cap}%",
-    tooltip_muted: "Muted | cap: {cap}%",
-    status_inactive: "No device",
+    tooltip_volume: "{pct}% · cap {cap}%",
+    tooltip_muted: "Muted · cap {cap}%",
+    status_inactive: "○ No device",
 
     about_title: "About WinSoftVol",
-    about_body: "v{version} ({hash})\n{desc}\n\nAuthor:  {authors}\nBuilt:   {build}\n\n<a href=\"{homepage}\">Project Homepage</a>\n\nIf you find WinSoftVol useful, please consider supporting its development.\n<a href=\"{sponsor}\">Sponsor on GitHub \u{2665}</a>{update}",
+    about_body: "{desc}\n\nVersion:  v{version} ({hash})\nBuilt:    {build}\nAuthor:   {authors}{update}",
     about_update: "\n\n<a href=\"{url}\">\u{1F195} New version {tag} available \u{2014} click to download</a>",
 
     notif_title_exclusive: "WinSoftVol — exclusive mode detected",
@@ -273,7 +273,7 @@ static ZH_CN: Strings = Strings {
     menu_about: "关于 WinSoftVol",
     menu_autostart: "开机自启动",
     menu_softvol: "强制软件音量",
-    menu_night: "夜间模式",
+    menu_night: "夜间限音",
     menu_volcap: "音量上限",
     menu_startup_vol: "启动音量",
     menu_off: "关闭",
@@ -285,12 +285,12 @@ static ZH_CN: Strings = Strings {
     menu_quit: "退出 WinSoftVol",
 
     tooltip_active: "WinSoftVol — 运行中",
-    tooltip_volume: "{pct}% | 上限 {cap}%",
-    tooltip_muted: "已静音 | 上限 {cap}%",
-    status_inactive: "未连接设备",
+    tooltip_volume: "{pct}% · 上限 {cap}%",
+    tooltip_muted: "已静音 · 上限 {cap}%",
+    status_inactive: "○ 未连接设备",
 
-    about_title: "关于 WinSoftVol",
-    about_body: "v{version} ({hash})\n{desc}\n\n作者:  {authors}\n构建:  {build}\n\n<a href=\"{homepage}\">项目主页</a>\n\n如果 WinSoftVol 对你有帮助，欢迎支持它的开发。\n<a href=\"{sponsor}\">在 GitHub 上赞助 \u{2665}</a>{update}",
+    about_title: "关于 软音桥 · WinSoftVol",
+    about_body: "{desc}\n\n版本：{version} ({hash})\n构建：{build}\n作者：{authors}{update}",
     about_update: "\n\n<a href=\"{url}\">\u{1F195} 新版本 {tag} 已发布 \u{2014} 点击下载</a>",
 
     notif_title_exclusive: "WinSoftVol — 检测到独占模式",
@@ -310,7 +310,7 @@ static ZH_TW: Strings = Strings {
     menu_about: "關於 WinSoftVol",
     menu_autostart: "開機自動啟動",
     menu_softvol: "強制軟體音量",
-    menu_night: "夜間模式",
+    menu_night: "夜間限音",
     menu_volcap: "音量上限",
     menu_startup_vol: "啟動音量",
     menu_off: "關閉",
@@ -322,12 +322,12 @@ static ZH_TW: Strings = Strings {
     menu_quit: "結束 WinSoftVol",
 
     tooltip_active: "WinSoftVol — 執行中",
-    tooltip_volume: "{pct}% | 上限 {cap}%",
-    tooltip_muted: "已靜音 | 上限 {cap}%",
-    status_inactive: "未連接裝置",
+    tooltip_volume: "{pct}% · 上限 {cap}%",
+    tooltip_muted: "已靜音 · 上限 {cap}%",
+    status_inactive: "○ 未連接裝置",
 
-    about_title: "關於 WinSoftVol",
-    about_body: "v{version} ({hash})\n{desc}\n\n作者:  {authors}\n建置:  {build}\n\n<a href=\"{homepage}\">專案首頁</a>\n\n如果 WinSoftVol 對你有幫助，歡迎支持它的開發。\n<a href=\"{sponsor}\">在 GitHub 上贊助 \u{2665}</a>{update}",
+    about_title: "關於 軟音橋 · WinSoftVol",
+    about_body: "{desc}\n\n版本：{version} ({hash})\n建置：{build}\n作者：{authors}{update}",
     about_update: "\n\n<a href=\"{url}\">\u{1F195} 新版本 {tag} 已發布 \u{2014} 點擊下載</a>",
 
     notif_title_exclusive: "WinSoftVol — 偵測到獨佔模式",
@@ -380,12 +380,12 @@ mod tests {
     #[test]
     fn tooltip_fills_placeholders() {
         let en = Lang::En.strings();
-        assert_eq!(en.tooltip(50, 100, false), "50% | cap: 100%");
-        assert_eq!(en.tooltip(0, 80, true), "Muted | cap: 80%");
+        assert_eq!(en.tooltip(50, 100, false), "50% · cap 100%");
+        assert_eq!(en.tooltip(0, 80, true), "Muted · cap 80%");
 
         let zh = Lang::ZhCn.strings();
-        assert_eq!(zh.tooltip(50, 100, false), "50% | 上限 100%");
-        assert_eq!(zh.tooltip(0, 80, true), "已静音 | 上限 80%");
+        assert_eq!(zh.tooltip(50, 100, false), "50% · 上限 100%");
+        assert_eq!(zh.tooltip(0, 80, true), "已静音 · 上限 80%");
     }
 
     #[test]
@@ -406,10 +406,11 @@ mod tests {
     fn about_body_fills_all_placeholders() {
         let s = Lang::ZhCn.strings();
         let body = s.about_body(
-            "0.3.2", "abc1234", "desc", "author", "2026-01-01", "https://home", "https://sponsor", "",
+            "0.3.4", "abc1234", "desc", "author", "2026-01-01", "https://home", "https://sponsor", "",
         );
         assert!(!body.contains('{'));
-        assert!(body.contains("0.3.2"));
-        assert!(body.contains("https://home"));
+        assert!(body.contains("0.3.4"));
+        assert!(body.contains("desc"));
+        assert!(body.contains("author"));
     }
 }
