@@ -133,12 +133,16 @@ pub struct Strings {
     pub menu_off: &'static str,
     pub menu_language: &'static str,
     pub menu_devices: &'static str,
+    pub menu_all_devices: &'static str,
+    pub menu_no_devices: &'static str,
+    pub menu_open_config: &'static str,
     pub menu_quit: &'static str,
 
-    // Tray tooltip
+    // Tray tooltip and the status row at the top of the menu
     pub tooltip_active: &'static str,
     pub tooltip_volume: &'static str,
     pub tooltip_muted: &'static str,
+    pub status_inactive: &'static str,
 
     // About dialog
     pub about_title: &'static str,
@@ -238,11 +242,15 @@ static EN: Strings = Strings {
     menu_off: "Off",
     menu_language: "Language",
     menu_devices: "Devices",
+    menu_all_devices: "All devices",
+    menu_no_devices: "(no output devices)",
+    menu_open_config: "Open config file",
     menu_quit: "Quit WinSoftVol",
 
     tooltip_active: "WinSoftVol — active",
     tooltip_volume: "{pct}% | cap: {cap}%",
     tooltip_muted: "Muted | cap: {cap}%",
+    status_inactive: "No device",
 
     about_title: "About WinSoftVol",
     about_body: "v{version} ({hash})\n{desc}\n\nAuthor:  {authors}\nBuilt:   {build}\n\n<a href=\"{homepage}\">Project Homepage</a>\n\nIf you find WinSoftVol useful, please consider supporting its development.\n<a href=\"{sponsor}\">Sponsor on GitHub \u{2665}</a>{update}",
@@ -271,11 +279,15 @@ static ZH_CN: Strings = Strings {
     menu_off: "关闭",
     menu_language: "语言",
     menu_devices: "设备",
+    menu_all_devices: "全部设备",
+    menu_no_devices: "（无输出设备）",
+    menu_open_config: "打开配置文件",
     menu_quit: "退出 WinSoftVol",
 
     tooltip_active: "WinSoftVol — 运行中",
     tooltip_volume: "{pct}% | 上限 {cap}%",
     tooltip_muted: "已静音 | 上限 {cap}%",
+    status_inactive: "未连接设备",
 
     about_title: "关于 WinSoftVol",
     about_body: "v{version} ({hash})\n{desc}\n\n作者:  {authors}\n构建:  {build}\n\n<a href=\"{homepage}\">项目主页</a>\n\n如果 WinSoftVol 对你有帮助，欢迎支持它的开发。\n<a href=\"{sponsor}\">在 GitHub 上赞助 \u{2665}</a>{update}",
@@ -304,11 +316,15 @@ static ZH_TW: Strings = Strings {
     menu_off: "關閉",
     menu_language: "語言",
     menu_devices: "裝置",
+    menu_all_devices: "全部裝置",
+    menu_no_devices: "（無輸出裝置）",
+    menu_open_config: "開啟設定檔",
     menu_quit: "結束 WinSoftVol",
 
     tooltip_active: "WinSoftVol — 執行中",
     tooltip_volume: "{pct}% | 上限 {cap}%",
     tooltip_muted: "已靜音 | 上限 {cap}%",
+    status_inactive: "未連接裝置",
 
     about_title: "關於 WinSoftVol",
     about_body: "v{version} ({hash})\n{desc}\n\n作者:  {authors}\n建置:  {build}\n\n<a href=\"{homepage}\">專案首頁</a>\n\n如果 WinSoftVol 對你有幫助，歡迎支持它的開發。\n<a href=\"{sponsor}\">在 GitHub 上贊助 \u{2665}</a>{update}",
@@ -350,6 +366,10 @@ mod tests {
             assert!(!s.menu_softvol.is_empty());
             assert!(!s.menu_language.is_empty());
             assert!(!s.menu_devices.is_empty());
+            assert!(!s.menu_all_devices.is_empty());
+            assert!(!s.menu_no_devices.is_empty());
+            assert!(!s.menu_open_config.is_empty());
+            assert!(!s.status_inactive.is_empty());
             assert!(!s.about_body.is_empty());
             assert!(!s.notif_reconnected.is_empty());
             assert!(!s.notif_device_not_found.is_empty());

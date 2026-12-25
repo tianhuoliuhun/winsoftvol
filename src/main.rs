@@ -90,6 +90,58 @@ fn active_device_config(cfg: &config::Config) -> &config::DeviceConfig {
         .unwrap_or(&cfg.default)
 }
 
+/// Mutable counterpart of [`active_device_config`]. Tray toggles must be saved
+/// into the same section the running configuration is read from; writing them
+/// to `[default]` while a pinned device carries its own entry would look like
+/// it worked, then silently revert on the next start.
+///
+/// A missing entry for the pinned device is created, seeded from `[default]`
+/// so its other fields keep the values that are currently in effect.
+#[cfg(windows)]
+fn active_device_config_mut(cfg: &mut config::Config) -> &mut config::DeviceConfig {
+    let seed = cfg.default.clone();
+    match cfg.general.pin_device.clone() {
+        Some(pin) => cfg.device.entry(pin).or_insert(seed),
+        None => &mut cfg.default,
+    }
+}
+
+/// Open `config.toml` in the user's default editor.
+///
+/// When the file does not exist yet it is written from the effective defaults
+/// first, so the menu entry always leads somewhere and the user starts from a
+/// file that already lists every available key.
+#[cfg(windows)]
+fn open_config_file() {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let path = config::Config::path();
+    if !path.exists() {
+        if let Err(e) = config::Config::default().save() {
+            eprintln!("failed to create {}: {e}", path.display());
+            return;
+        }
+    }
+
+    let file = HSTRING::from(path.to_string_lossy().as_ref());
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &file,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW signals failure with a return value <= 32.
+    if result.0 <= 32 {
+        eprintln!("failed to open {}", path.display());
+    }
+}
+
 #[cfg(windows)]
 fn local_time_minutes() -> u32 {
     use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -109,14 +161,17 @@ fn run() -> anyhow::Result<()> {
     };
 
     /// Output devices with their allow-list check state, for the tray menu.
-    fn device_menu_state(cfg: &config::Config) -> Vec<(String, bool)> {
-        audio::list_output_device_names()
-            .into_iter()
-            .map(|name| {
-                let checked = cfg.device_allowed(&name);
-                (name, checked)
-            })
-            .collect()
+    fn device_menu_state(cfg: &config::Config) -> tray::DeviceMenuState {
+        tray::DeviceMenuState {
+            items: audio::list_output_device_names()
+                .into_iter()
+                .map(|name| {
+                    let checked = cfg.device_allowed(&name);
+                    (name, checked)
+                })
+                .collect(),
+            all_allowed: cfg.general.devices.is_none(),
+        }
     }
 
     /// Create the audio bridge when the target device is allowed by the
@@ -190,6 +245,7 @@ fn run() -> anyhow::Result<()> {
         &initial_cfg.general.cap_presets,
         initial_cfg.general.startup_volume,
         &device_menu_state(&initial_cfg),
+        i18n::strings().status_inactive,
     )?;
     let cfg_state = Arc::new(RwLock::new(initial_cfg));
 
@@ -244,7 +300,7 @@ fn run() -> anyhow::Result<()> {
             }
         }
 
-        // Update tray icon and tooltip when volume, mute, or cap changes
+        // Update tray icon, tooltip and status row when volume, mute, or cap changes
         if let Some(ref b) = bridge {
             let (vol, muted) = b.current_volume();
             let pct = (vol * 100.0).round() as u32;
@@ -257,6 +313,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 let tooltip = i18n::strings().tooltip(pct, cap, muted);
                 tray_state.set_tooltip(&tooltip);
+                tray_state.set_status(&tooltip);
+            }
+        } else if last_display.take().is_some() {
+            // The bridge went away (pinned device unplugged, disallowed, or the
+            // pin changed). Drop the stale level from both icon and menu.
+            tray_state.set_status(i18n::strings().status_inactive);
+            if let Ok(icon) = tray::render_base_icon() {
+                let _ = tray_state.update_icon(icon);
             }
         }
 
@@ -291,14 +355,17 @@ fn run() -> anyhow::Result<()> {
                         }
                     } else if !night && in_night_mode {
                         in_night_mode = false;
-                        cap_flag.store(cfg.default.cap_percent, Ordering::Relaxed);
+                        // Restore the cap that is actually in effect for the
+                        // current device, not `[default]` — a pinned device may
+                        // carry its own override.
+                        cap_flag.store(active_device_config(&cfg).cap_percent, Ordering::Relaxed);
                         if let Some(ref b) = bridge {
                             let _ = b.apply_cap();
                         }
                     }
                 } else if in_night_mode {
                     in_night_mode = false;
-                    cap_flag.store(cfg.default.cap_percent, Ordering::Relaxed);
+                    cap_flag.store(active_device_config(&cfg).cap_percent, Ordering::Relaxed);
                     if let Some(ref b) = bridge {
                         let _ = b.apply_cap();
                     }
@@ -328,8 +395,13 @@ fn run() -> anyhow::Result<()> {
                         last_config_mtime = Some(mtime);
                         match config::Config::try_load() {
                             Ok(new_cfg) => {
-                                let devices_changed = new_cfg.general.devices
-                                    != cfg_state.read().unwrap().general.devices;
+                                let (devices_changed, pin_changed) = {
+                                    let old = cfg_state.read().unwrap();
+                                    (
+                                        new_cfg.general.devices != old.general.devices,
+                                        new_cfg.general.pin_device != old.general.pin_device,
+                                    )
+                                };
                                 let dev_cfg = active_device_config(&new_cfg);
                                 softvol_flag.store(dev_cfg.force_sw_volume, Ordering::Relaxed);
                                 cap_flag.store(dev_cfg.cap_percent, Ordering::Relaxed);
@@ -357,9 +429,11 @@ fn run() -> anyhow::Result<()> {
                                     tray_state.set_autostart(new_cfg.general.autostart);
                                 }
                                 *cfg_state.write().unwrap() = new_cfg;
-                                if devices_changed {
-                                    // The device allow list changed: re-evaluate the
-                                    // bridge and refresh the device menu.
+                                if devices_changed || pin_changed {
+                                    // The allow list or the pinned target changed,
+                                    // so the bridge must be re-created — a pin
+                                    // change would otherwise only take effect
+                                    // after a restart.
                                     drop(bridge.take());
                                     {
                                         let cfg = cfg_state.read().unwrap();
@@ -370,9 +444,11 @@ fn run() -> anyhow::Result<()> {
                                         );
                                         bridge = b;
                                     }
-                                    tray_state.set_devices(&device_menu_state(
-                                        &cfg_state.read().unwrap(),
-                                    ));
+                                    if devices_changed {
+                                        tray_state.set_devices(&device_menu_state(
+                                            &cfg_state.read().unwrap(),
+                                        ));
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -435,6 +511,8 @@ fn run() -> anyhow::Result<()> {
             if event.id() == &tray_state.about_id {
                 let latest = update_state.lock().unwrap().clone();
                 about::show_about(latest.as_deref());
+            } else if event.id() == &tray_state.open_config_id {
+                open_config_file();
             } else if event.id() == &tray_state.quit_id {
                 unsafe {
                     let _ = KillTimer(HWND(0), 1);
@@ -459,7 +537,7 @@ fn run() -> anyhow::Result<()> {
                 softvol_flag.store(new_state, Ordering::Relaxed);
                 {
                     let mut cfg = cfg_state.write().unwrap();
-                    cfg.default.force_sw_volume = new_state;
+                    active_device_config_mut(&mut cfg).force_sw_volume = new_state;
                     let _ = cfg.save();
                 }
             } else if event.id() == &tray_state.night_id {
@@ -498,6 +576,24 @@ fn run() -> anyhow::Result<()> {
                         break;
                     }
                 }
+                if !handled && event.id() == &tray_state.devices_all_id {
+                    // "All devices" collapses the allow list back to its
+                    // unrestricted form (`devices = None`) in one click, rather
+                    // than making the user tick every entry by hand.
+                    {
+                        let mut cfg = cfg_state.write().unwrap();
+                        cfg.general.devices = None;
+                        let _ = cfg.save();
+                    }
+                    tray_state.set_devices(&device_menu_state(&cfg_state.read().unwrap()));
+                    drop(bridge.take());
+                    {
+                        let cfg = cfg_state.read().unwrap();
+                        let (b, _) = create_bridge(&cfg, softvol_flag.clone(), cap_flag.clone());
+                        bridge = b;
+                    }
+                    handled = true;
+                }
                 if !handled {
                     let toggled = tray_state
                         .device_ids
@@ -531,7 +627,7 @@ fn run() -> anyhow::Result<()> {
                             }
                             {
                                 let mut cfg = cfg_state.write().unwrap();
-                                cfg.default.cap_percent = *pct;
+                                active_device_config_mut(&mut cfg).cap_percent = *pct;
                                 let _ = cfg.save();
                             }
                             tray_state.set_volcap(*pct);

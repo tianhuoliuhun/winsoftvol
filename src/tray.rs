@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
@@ -5,20 +7,43 @@ use crate::i18n;
 
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
+/// Choices offered by the "startup volume" submenu.
+///
+/// Deliberately independent of `cap_presets`: the cap presets are ceilings the
+/// user picks from, whereas the startup level also needs low steps (down to
+/// silence) to be usable as a gentle fade-in target.
+const STARTUP_VOLUME_PRESETS: [u32; 7] = [100, 80, 60, 40, 20, 10, 0];
+
+/// Longest device name kept verbatim in the menu before it gets elided.
+const DEVICE_LABEL_MAX_CHARS: usize = 42;
+
+/// The output-device list as the tray should present it, plus whether the allow
+/// list currently restricts anything at all (i.e. `devices = None`).
+pub struct DeviceMenuState {
+    pub items: Vec<(String, bool)>,
+    pub all_allowed: bool,
+}
+
 pub struct Tray {
     _icon: TrayIcon,
     pub about_id: MenuId,
     pub autostart_id: MenuId,
     pub softvol_id: MenuId,
     pub night_id: MenuId,
+    pub open_config_id: MenuId,
+    pub devices_all_id: MenuId,
     pub volcap_ids: Vec<(MenuId, u32)>,
     pub startup_vol_ids: Vec<(MenuId, Option<u32>)>,
     pub lang_ids: Vec<(MenuId, i18n::Lang)>,
     pub device_ids: Vec<(MenuId, String)>,
+    status_item: MenuItem,
     about_item: MenuItem,
+    open_config_item: MenuItem,
     autostart_item: CheckMenuItem,
     softvol_item: CheckMenuItem,
     night_item: CheckMenuItem,
+    devices_all_item: CheckMenuItem,
+    devices_empty_item: MenuItem,
     volcap_submenu: Submenu,
     sv_submenu: Submenu,
     lang_submenu: Submenu,
@@ -31,6 +56,7 @@ pub struct Tray {
     pub quit_id: MenuId,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_tray(
     autostart_enabled: bool,
     softvol_enabled: bool,
@@ -38,16 +64,24 @@ pub fn build_tray(
     volcap_percent: u32,
     cap_presets: &[u32],
     startup_volume: Option<u32>,
-    devices: &[(String, bool)],
+    devices: &DeviceMenuState,
+    status: &str,
 ) -> anyhow::Result<Tray> {
     let s = i18n::strings();
+
+    // A permanently disabled first row that reads the live level, so the menu
+    // answers "what is it at right now?" without hovering for a tooltip.
+    let status_item = MenuItem::new(status, false, None);
+
     let about_item = MenuItem::new(s.menu_about, true, None);
+    let open_config_item = MenuItem::new(s.menu_open_config, true, None);
     let autostart_item = CheckMenuItem::new(s.menu_autostart, true, autostart_enabled, None);
     let softvol_item = CheckMenuItem::new(s.menu_softvol, true, softvol_enabled, None);
     let night_item = CheckMenuItem::new(s.menu_night, true, night_enabled, None);
     let quit_item = MenuItem::new(s.menu_quit, true, None);
 
     let about_id = about_item.id().clone();
+    let open_config_id = open_config_item.id().clone();
     let autostart_id = autostart_item.id().clone();
     let softvol_id = softvol_item.id().clone();
     let night_id = night_item.id().clone();
@@ -66,11 +100,11 @@ pub fn build_tray(
         volcap_items.iter().map(|i| i as &dyn IsMenuItem).collect();
     let volcap_submenu = Submenu::with_items(s.menu_volcap, true, &volcap_dyn)?;
 
-    // Startup volume submenu — "Off" + same presets as cap
+    // Startup volume submenu — "Off" + its own preset ladder
     let off_item = CheckMenuItem::new(s.menu_off, true, startup_volume.is_none(), None);
     let mut startup_vol_ids: Vec<(MenuId, Option<u32>)> = vec![(off_item.id().clone(), None)];
     let mut startup_vol_items: Vec<CheckMenuItem> = vec![off_item];
-    for &pct in cap_presets {
+    for &pct in STARTUP_VOLUME_PRESETS.iter() {
         let label = format!("{pct}%");
         let item = CheckMenuItem::new(&label, true, startup_volume == Some(pct), None);
         startup_vol_ids.push((item.id().clone(), Some(pct)));
@@ -94,34 +128,56 @@ pub fn build_tray(
     let lang_dyn: Vec<&dyn IsMenuItem> = lang_items.iter().map(|i| i as &dyn IsMenuItem).collect();
     let lang_submenu = Submenu::with_items(s.menu_language, true, &lang_dyn)?;
 
-    // Devices submenu — multi-select allow list of output devices
+    // Devices submenu — an "all devices" shortcut above the multi-select list.
+    // `all_allowed` mirrors `devices = None`, which no individual check item can
+    // express: when the list is unrestricted every device is checked, which is
+    // indistinguishable from the user having ticked them all by hand.
+    let devices_all_item =
+        CheckMenuItem::new(s.menu_all_devices, true, devices.all_allowed, None);
+    let devices_all_id = devices_all_item.id().clone();
+    let devices_empty_item = MenuItem::new(s.menu_no_devices, false, None);
+
     let mut device_items: Vec<CheckMenuItem> = Vec::new();
     let mut device_ids: Vec<(MenuId, String)> = Vec::new();
-    for (name, checked) in devices {
-        let item = CheckMenuItem::new(name, true, *checked, None);
+    for (name, checked) in &devices.items {
+        let item = CheckMenuItem::new(elide_device_label(name), true, *checked, None);
         device_ids.push((item.id().clone(), name.clone()));
         device_items.push(item);
     }
-    let device_dyn: Vec<&dyn IsMenuItem> =
-        device_items.iter().map(|i| i as &dyn IsMenuItem).collect();
-    let devices_submenu = Submenu::with_items(s.menu_devices, true, &device_dyn)?;
+
+    let mut dev_dyn: Vec<&dyn IsMenuItem> = vec![&devices_all_item as &dyn IsMenuItem];
+    for item in &device_items {
+        dev_dyn.push(item as &dyn IsMenuItem);
+    }
+    if devices.items.is_empty() {
+        dev_dyn.push(&devices_empty_item as &dyn IsMenuItem);
+    }
+    let devices_submenu = Submenu::with_items(s.menu_devices, true, &dev_dyn)?;
 
     let menu = Menu::new();
-    menu.append(&about_item)?;
+    menu.append(&status_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
-    menu.append(&autostart_item)?;
     menu.append(&softvol_item)?;
     menu.append(&night_item)?;
-    menu.append(&lang_submenu)?;
-    menu.append(&devices_submenu)?;
+    menu.append(&autostart_item)?;
+    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&volcap_submenu)?;
     menu.append(&sv_submenu)?;
+    menu.append(&devices_submenu)?;
+    menu.append(&lang_submenu)?;
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&open_config_item)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&about_item)?;
     menu.append(&quit_item)?;
 
-    let img = image::load_from_memory(ICON)?.into_rgba8();
-    let (w, h) = img.dimensions();
-    let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h)?;
+    let icon = base_icon_rgba()
+        .map(|base| {
+            let (w, h) = base.dimensions();
+            tray_icon::Icon::from_rgba(base.as_raw().clone(), w, h)
+        })
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("embedded tray icon could not be decoded"))?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -136,14 +192,20 @@ pub fn build_tray(
         autostart_id,
         softvol_id,
         night_id,
+        open_config_id,
+        devices_all_id,
         volcap_ids,
         startup_vol_ids,
         lang_ids,
         device_ids,
+        status_item,
         about_item,
+        open_config_item,
         autostart_item,
         softvol_item,
         night_item,
+        devices_all_item,
+        devices_empty_item,
         volcap_submenu,
         sv_submenu,
         lang_submenu,
@@ -157,32 +219,69 @@ pub fn build_tray(
     })
 }
 
+/// Menu labels have no tooltips, and some drivers append port / index suffixes
+/// that make endpoint names very wide. Truncate for display only — the config
+/// keeps storing the full name, which is what matching actually uses.
+fn elide_device_label(name: &str) -> String {
+    if name.chars().count() <= DEVICE_LABEL_MAX_CHARS {
+        return name.to_string();
+    }
+    let mut out: String = name.chars().take(DEVICE_LABEL_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// The embedded icon decoded once and kept for the process lifetime.
+///
+/// Rendering a level icon happens on every volume step (once per wheel notch),
+/// so decoding the PNG and resizing it each time would be pure waste.
+fn base_icon_rgba() -> Option<&'static image::RgbaImage> {
+    static BASE: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
+    BASE.get_or_init(|| image::load_from_memory(ICON).ok().map(|i| i.into_rgba8()))
+        .as_ref()
+}
+
 fn bar_filled_px(volume: f32, size: u32) -> u32 {
     ((volume.clamp(0.0, 1.0) * size as f32).round() as u32).min(size)
 }
 
 const ICON_SIZE: u32 = 32;
-const BAR_HEIGHT: u32 = 4;
+const BAR_HEIGHT: u32 = 6;
 
-/// Renders a 32×32 icon with a volume bar overlaid on the bottom 4 rows.
-/// Bar is white when active, red when muted.
+/// The plain application icon, used when no bridge is attached.
+pub fn render_base_icon() -> anyhow::Result<tray_icon::Icon> {
+    let base = base_icon_rgba()
+        .ok_or_else(|| anyhow::anyhow!("embedded tray icon could not be decoded"))?;
+    let (w, h) = base.dimensions();
+    Ok(tray_icon::Icon::from_rgba(base.as_raw().clone(), w, h)?)
+}
+
+/// Renders a 32×32 icon with a volume bar overlaid on the bottom rows.
+///
+/// A dark separator is drawn just above the bar so the fill stays readable
+/// where the artwork underneath is light. Bar is white when active, red when
+/// muted.
 pub fn render_volume_icon(volume: f32, muted: bool) -> anyhow::Result<tray_icon::Icon> {
-    const SIZE: u32 = ICON_SIZE;
-    const BAR_H: u32 = BAR_HEIGHT;
+    let base = base_icon_rgba()
+        .ok_or_else(|| anyhow::anyhow!("embedded tray icon could not be decoded"))?;
+    let mut img = image::imageops::resize(base, ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Triangle);
 
-    let base = image::load_from_memory(ICON)?.into_rgba8();
-    let mut img = image::imageops::resize(&base, SIZE, SIZE, image::imageops::FilterType::Triangle);
-
-    let filled = bar_filled_px(volume, SIZE);
     let bar_color = if muted {
-        image::Rgba([210u8, 60, 60, 255])
+        image::Rgba([220u8, 70, 70, 255])
     } else {
-        image::Rgba([255u8, 255u8, 255u8, 230])
+        image::Rgba([255u8, 255u8, 255u8, 255])
     };
-    let track_color = image::Rgba([0u8, 0u8, 0u8, 120]);
+    let track_color = image::Rgba([0u8, 0u8, 0u8, 140]);
+    let separator_color = image::Rgba([0u8, 0u8, 0u8, 90]);
 
-    for y in (SIZE - BAR_H)..SIZE {
-        for x in 0..SIZE {
+    let filled = bar_filled_px(volume, ICON_SIZE);
+
+    let sep_y = ICON_SIZE - BAR_HEIGHT - 1;
+    for x in 0..ICON_SIZE {
+        img.put_pixel(x, sep_y, separator_color);
+    }
+    for y in (ICON_SIZE - BAR_HEIGHT)..ICON_SIZE {
+        for x in 0..ICON_SIZE {
             img.put_pixel(x, y, if x < filled { bar_color } else { track_color });
         }
     }
@@ -196,6 +295,7 @@ impl Tray {
     pub fn apply_language(&self) {
         let s = i18n::strings();
         self.about_item.set_text(s.menu_about);
+        self.open_config_item.set_text(s.menu_open_config);
         self.autostart_item.set_text(s.menu_autostart);
         self.softvol_item.set_text(s.menu_softvol);
         self.night_item.set_text(s.menu_night);
@@ -203,6 +303,8 @@ impl Tray {
         self.sv_submenu.set_text(s.menu_startup_vol);
         self.lang_submenu.set_text(s.menu_language);
         self.devices_submenu.set_text(s.menu_devices);
+        self.devices_all_item.set_text(s.menu_all_devices);
+        self.devices_empty_item.set_text(s.menu_no_devices);
         self.quit_item.set_text(s.menu_quit);
         let active = i18n::lang();
         for (item, (_, lang)) in self.lang_items.iter().zip(self.lang_ids.iter()) {
@@ -210,18 +312,32 @@ impl Tray {
         }
     }
 
+    /// Update the disabled status row (level, cap, mute) at the top of the menu.
+    pub fn set_status(&self, text: &str) {
+        self.status_item.set_text(text);
+    }
+
     /// Rebuild the device submenu from the current output device list.
-    pub fn set_devices(&mut self, devices: &[(String, bool)]) {
+    pub fn set_devices(&mut self, devices: &DeviceMenuState) {
         for item in self.device_items.drain(..) {
             let _ = self.devices_submenu.remove(&item);
         }
         self.device_ids.clear();
-        for (name, checked) in devices {
-            let item = CheckMenuItem::new(name, true, *checked, None);
+        self.devices_all_item.set_checked(devices.all_allowed);
+
+        // The placeholder is re-appended below only when the list is empty.
+        let _ = self.devices_submenu.remove(&self.devices_empty_item);
+
+        for (name, checked) in &devices.items {
+            let item = CheckMenuItem::new(elide_device_label(name), true, *checked, None);
             if self.devices_submenu.append(&item).is_ok() {
                 self.device_ids.push((item.id().clone(), name.clone()));
                 self.device_items.push(item);
             }
+        }
+
+        if devices.items.is_empty() {
+            let _ = self.devices_submenu.append(&self.devices_empty_item);
         }
     }
 
@@ -234,24 +350,20 @@ impl Tray {
         let _ = self._icon.set_tooltip(Some(text));
     }
 
-    #[allow(dead_code)]
     pub fn set_volcap(&self, pct: u32) {
         for (item, &(_, item_pct)) in self.volcap_items.iter().zip(self.volcap_ids.iter()) {
             item.set_checked(item_pct == pct);
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_softvol(&self, enabled: bool) {
         self.softvol_item.set_checked(enabled);
     }
 
-    #[allow(dead_code)]
     pub fn set_night(&self, enabled: bool) {
         self.night_item.set_checked(enabled);
     }
 
-    #[allow(dead_code)]
     pub fn set_startup_vol(&self, vol: Option<u32>) {
         for (item, (_, item_vol)) in self
             .startup_vol_items
@@ -262,7 +374,6 @@ impl Tray {
         }
     }
 
-    #[allow(dead_code)]
     pub fn set_autostart(&self, enabled: bool) {
         self.autostart_item.set_checked(enabled);
     }
@@ -270,7 +381,7 @@ impl Tray {
 
 #[cfg(test)]
 mod tests {
-    use super::bar_filled_px;
+    use super::{bar_filled_px, elide_device_label, DEVICE_LABEL_MAX_CHARS, STARTUP_VOLUME_PRESETS};
 
     #[test]
     fn bar_zero_volume() {
@@ -305,17 +416,59 @@ mod tests {
     }
 
     #[test]
+    fn render_base_icon_smoke() {
+        assert!(super::render_base_icon().is_ok());
+    }
+
+    #[test]
     fn icon_size_is_32() {
         assert_eq!(super::ICON_SIZE, 32);
     }
 
     #[test]
-    fn bar_height_is_4() {
-        assert_eq!(super::BAR_HEIGHT, 4);
+    fn bar_height_fits_inside_icon_with_room_for_separator() {
+        assert_eq!(super::BAR_HEIGHT, 6);
+        assert!(super::BAR_HEIGHT + 1 < super::ICON_SIZE);
     }
 
     #[test]
-    fn bar_height_less_than_icon_size() {
-        assert!(super::BAR_HEIGHT < super::ICON_SIZE);
+    fn elide_keeps_short_names_verbatim() {
+        assert_eq!(elide_device_label("Speakers"), "Speakers");
+    }
+
+    #[test]
+    fn elide_keeps_names_at_the_limit_verbatim() {
+        let name = "a".repeat(DEVICE_LABEL_MAX_CHARS);
+        assert_eq!(elide_device_label(&name), name);
+    }
+
+    #[test]
+    fn elide_truncates_long_names_to_the_limit() {
+        let name = "a".repeat(DEVICE_LABEL_MAX_CHARS + 20);
+        let out = elide_device_label(&name);
+        assert_eq!(out.chars().count(), DEVICE_LABEL_MAX_CHARS);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn elide_counts_characters_not_bytes() {
+        // A CJK name of exactly the limit must not be truncated.
+        let name = "扬".repeat(DEVICE_LABEL_MAX_CHARS);
+        assert_eq!(elide_device_label(&name), name);
+    }
+
+    #[test]
+    fn startup_presets_are_descending_and_include_silence() {
+        for w in STARTUP_VOLUME_PRESETS.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+        assert_eq!(STARTUP_VOLUME_PRESETS.last(), Some(&0));
+    }
+
+    #[test]
+    fn startup_presets_stay_in_valid_range() {
+        for p in STARTUP_VOLUME_PRESETS {
+            assert!(p <= 100);
+        }
     }
 }
